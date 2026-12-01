@@ -245,6 +245,11 @@ namespace dxvk {
         extensions.push_back(extra);
     }
 
+    for (const auto& extra : m_extraExtensions)
+      Logger::info(str::format(
+        "Vulkan device extension ", extra.extensionName,
+        " included in VkDevice create info"));
+
     // Create extension list that we can pass to Vulkan
     std::vector<const char*> extensionNames;
     extensionNames.reserve(extensions.size());

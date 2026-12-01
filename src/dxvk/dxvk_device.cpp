@@ -691,13 +691,25 @@ namespace dxvk {
   }
   
   
-  void DxvkDevice::waitForIdle() {
+  VkResult DxvkDevice::waitForIdle() {
     m_submissionQueue.waitForIdle();
     m_submissionQueue.lockDeviceQueue();
 
-    if (m_vkd->vkDeviceWaitIdle(m_vkd->device()) != VK_SUCCESS)
+    VkResult result = m_vkd->vkDeviceWaitIdle(m_vkd->device());
+    if (result != VK_SUCCESS)
       Logger::err("DxvkDevice: waitForIdle: Operation failed");
 
+    m_submissionQueue.unlockDeviceQueue();
+    return result;
+  }
+
+
+  void DxvkDevice::lockDeviceQueue() {
+    m_submissionQueue.lockDeviceQueue();
+  }
+
+
+  void DxvkDevice::unlockDeviceQueue() {
     m_submissionQueue.unlockDeviceQueue();
   }
   

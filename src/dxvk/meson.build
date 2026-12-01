@@ -100,6 +100,8 @@ endif
 dxvk_extra_deps = [ dependency('threads') ]
 if platform == 'linux'
   dxvk_extra_deps += [ cpp.find_library('dl', required: false) ]
+elif platform == 'windows'
+  dxvk_extra_deps += [ cpp.find_library('psapi') ]
 endif
 
 dxvk_lib = static_library('dxvk', dxvk_src, glsl_generator.process(dxvk_shaders), dxvk_version,
@@ -110,5 +112,6 @@ dxvk_lib = static_library('dxvk', dxvk_src, glsl_generator.process(dxvk_shaders)
 
 dxvk_dep = declare_dependency(
   link_with           : [ dxvk_lib ],
+  dependencies        : dxvk_extra_deps,
   include_directories : [ dxvk_include_path ],
 )

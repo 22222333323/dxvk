@@ -13,6 +13,8 @@
 #include "../wsi/wsi_window.h"
 #include "../wsi/wsi_monitor.h"
 
+#include <array>
+#include <mutex>
 #include <vector>
 
 namespace dxvk {
@@ -147,6 +149,10 @@ namespace dxvk {
     D3DGAMMARAMP              m_ramp;
 
     Rc<DxvkDevice>            m_device;
+    std::array<Rc<DxvkImage>, 2> m_vrSubmitImages;
+    std::mutex                m_vrSubmitMutex;
+    uint64_t                  m_vrImageRecreationCount = 0;
+    bool                      m_loggedMonitorPresentSkip = false;
     Rc<DxvkSwapchainBlitter>  m_blitter;
 
     std::unordered_map<
@@ -188,7 +194,8 @@ namespace dxvk {
 
     D3D9VkExtSwapchain m_swapchainExt;
 
-    void PresentImage(UINT PresentInterval);
+    void PresentImage(UINT PresentInterval, bool SkipMonitorPresent);
+    bool SubmitVRFrame(const Rc<DxvkImage>& sourceImage, D3D9DeviceLock& deviceLock);
 
     Rc<Presenter> CreatePresenter(
             HWND                Window,

@@ -746,7 +746,17 @@ namespace dxvk {
      * used to ensure that resources that were previously
      * used by the GPU can be safely destroyed.
      */
-    void waitForIdle();
+    VkResult waitForIdle();
+
+    /**
+     * \brief Locks the graphics queue for external submissions
+     */
+    void lockDeviceQueue();
+
+    /**
+     * \brief Unlocks the graphics queue after external submissions
+     */
+    void unlockDeviceQueue();
     
   private:
     

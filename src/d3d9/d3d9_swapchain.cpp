@@ -2,6 +2,8 @@
 #include "d3d9_surface.h"
 #include "d3d9_monitor.h"
 
+#include "../dxvk/dxvk_openvr.h"
+
 #include "d3d9_hud.h"
 #include "d3d9_window.h"
 
@@ -189,7 +191,17 @@ namespace dxvk {
     try {
       UpdateWindowedRefreshRate();
       UpdateTargetFrameRate(presentInterval);
-      PresentImage(presentInterval);
+      Rc<DxvkImage> vrSourceImage;
+      if (VrInstance::s_instance.autoSubmitBackbuffer())
+        vrSourceImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
+      bool vrFrameSubmitted = false;
+      if (vrSourceImage)
+        vrFrameSubmitted = SubmitVRFrame(vrSourceImage, lock);
+      const bool skipMonitorPresent = vrFrameSubmitted
+        && env::getEnvVar("EZ2_VR_SKIP_MONITOR_PRESENT") == "1";
+      if (skipMonitorPresent && !std::exchange(m_loggedMonitorPresentSkip, true))
+        Logger::info("OpenVR: skipping monitor WSI presentation; D3D9 frame tracking remains active");
+      PresentImage(presentInterval, skipMonitorPresent);
       return D3D_OK;
     } catch (const DxvkError& e) {
       Logger::err(e.message());
@@ -840,84 +852,84 @@ namespace dxvk {
   }
 
 
-  void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
+  void D3D9SwapChainEx::PresentImage(UINT SyncInterval, bool SkipMonitorPresent) {
     m_parent->EndFrame(m_latencyTracker);
     m_parent->Flush();
 
     if (m_latencyTracker)
       m_latencyTracker->notifyCpuPresentBegin(m_wctx->frameId + 1u);
 
-    // Retrieve the image and image view to present
     VkResult status = VK_SUCCESS;
 
-    Rc<DxvkImage> swapImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
-    Rc<DxvkImageView> swapImageView = m_backBuffers[0]->GetCommonTexture()->GetSampleView(false);
-
-    // Presentation semaphores and WSI swap chain image
-    PresenterSync sync = { };
-    Rc<DxvkImage> backBuffer;
-
-    status = m_wctx->presenter->acquireNextImage(sync, backBuffer);
-
-    if (status >= 0 && status != VK_NOT_READY) {
-      VkRect2D srcRect = {
-        {  int32_t(m_srcRect.left),                    int32_t(m_srcRect.top)                    },
-        { uint32_t(m_srcRect.right - m_srcRect.left), uint32_t(m_srcRect.bottom - m_srcRect.top) } };
-
-      VkRect2D dstRect = {
-        {  int32_t(m_dstRect.left),                    int32_t(m_dstRect.top)                    },
-        { uint32_t(m_dstRect.right - m_dstRect.left), uint32_t(m_dstRect.bottom - m_dstRect.top) } };
-
-      // Bump frame ID
+    if (SkipMonitorPresent) {
       m_wctx->frameId += 1;
+      m_wctx->frameLatencySignal->signal(m_wctx->frameId);
 
-      // Present from CS thread so that we don't
-      // have to synchronize with it first.
-      DxvkImageViewKey viewInfo;
-      viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
-      viewInfo.usage      = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-      viewInfo.format     = backBuffer->info().format;
-      viewInfo.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
-      viewInfo.mipIndex   = 0u;
-      viewInfo.mipCount   = 1u;
-      viewInfo.layerIndex = 0u;
-      viewInfo.layerCount = 1u;
+      if (m_latencyTracker)
+        m_latencyTracker->notifyGpuPresentEnd(m_wctx->frameId);
+    } else {
+      Rc<DxvkImage> swapImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
+      Rc<DxvkImageView> swapImageView = m_backBuffers[0]->GetCommonTexture()->GetSampleView(false);
 
-      m_parent->EmitCs([
-        cDevice         = m_device,
-        cPresenter      = m_wctx->presenter,
-        cBlitter        = m_blitter,
-        cColorSpace     = m_colorspace,
-        cSrcView        = swapImageView,
-        cSrcRect        = srcRect,
-        cDstView        = backBuffer->createView(viewInfo),
-        cDstRect        = dstRect,
-        cSync           = sync,
-        cFrameId        = m_wctx->frameId,
-        cLatency        = m_latencyTracker
-      ] (DxvkContext* ctx) {
-        // Update back buffer color space as necessary
-        if (cSrcView->image()->info().colorSpace != cColorSpace) {
-          DxvkImageUsageInfo usage = { };
-          usage.colorSpace = cColorSpace;
+      PresenterSync sync = { };
+      Rc<DxvkImage> backBuffer;
 
-          ctx->ensureImageCompatibility(cSrcView->image(), usage);
-        }
+      status = m_wctx->presenter->acquireNextImage(sync, backBuffer);
 
-        // Blit back buffer onto Vulkan swap chain
-        auto contextObjects = ctx->beginExternalRendering();
+      if (status >= 0 && status != VK_NOT_READY) {
+        VkRect2D srcRect = {
+          {  int32_t(m_srcRect.left),                    int32_t(m_srcRect.top)                    },
+          { uint32_t(m_srcRect.right - m_srcRect.left), uint32_t(m_srcRect.bottom - m_srcRect.top) } };
 
-        cBlitter->present(contextObjects, VkClearColorValue(),
-          cDstView, cDstRect, cSrcView, cSrcRect);
+        VkRect2D dstRect = {
+          {  int32_t(m_dstRect.left),                    int32_t(m_dstRect.top)                    },
+          { uint32_t(m_dstRect.right - m_dstRect.left), uint32_t(m_dstRect.bottom - m_dstRect.top) } };
 
-        // Submit command list and present
-        ctx->synchronizeWsi(cSync);
-        ctx->flushCommandList(nullptr, nullptr);
+        m_wctx->frameId += 1;
 
-        cDevice->presentImage(cPresenter, cLatency, cFrameId, 0, nullptr, nullptr);
-      });
+        DxvkImageViewKey viewInfo;
+        viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.usage      = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        viewInfo.format     = backBuffer->info().format;
+        viewInfo.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
+        viewInfo.mipIndex   = 0u;
+        viewInfo.mipCount   = 1u;
+        viewInfo.layerIndex = 0u;
+        viewInfo.layerCount = 1u;
 
-      m_parent->FlushCsChunk();
+        m_parent->EmitCs([
+          cDevice         = m_device,
+          cPresenter      = m_wctx->presenter,
+          cBlitter        = m_blitter,
+          cColorSpace     = m_colorspace,
+          cSrcView        = swapImageView,
+          cSrcRect        = srcRect,
+          cDstView        = backBuffer->createView(viewInfo),
+          cDstRect        = dstRect,
+          cSync           = sync,
+          cFrameId        = m_wctx->frameId,
+          cLatency        = m_latencyTracker
+        ] (DxvkContext* ctx) {
+          if (cSrcView->image()->info().colorSpace != cColorSpace) {
+            DxvkImageUsageInfo usage = { };
+            usage.colorSpace = cColorSpace;
+
+            ctx->ensureImageCompatibility(cSrcView->image(), usage);
+          }
+
+          auto contextObjects = ctx->beginExternalRendering();
+
+          cBlitter->present(contextObjects, VkClearColorValue(),
+            cDstView, cDstRect, cSrcView, cSrcRect);
+
+          ctx->synchronizeWsi(cSync);
+          ctx->flushCommandList(nullptr, nullptr);
+
+          cDevice->presentImage(cPresenter, cLatency, cFrameId, 0, nullptr, nullptr);
+        });
+
+        m_parent->FlushCsChunk();
+      }
     }
 
     if (m_latencyTracker) {
@@ -957,6 +969,122 @@ namespace dxvk {
       m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
 
     m_parent->m_dirty.set(D3D9DeviceDirtyFlag::Framebuffer);
+  }
+
+
+  bool D3D9SwapChainEx::SubmitVRFrame(
+          const Rc<DxvkImage>& sourceImage,
+          D3D9DeviceLock&      deviceLock) {
+    std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+
+    const DxvkImageCreateInfo& sourceInfo = sourceImage->info();
+    if (sourceInfo.type != VK_IMAGE_TYPE_2D || sourceInfo.numLayers != 1) {
+      VrInstance::s_instance.setLastError("Unsupported D3D9 backbuffer image shape");
+      return false;
+    }
+
+    try {
+      if (!m_vrSubmitImages[0]
+       || !m_vrSubmitImages[1]
+       || m_vrSubmitImages[0]->info().format != VK_FORMAT_R8G8B8A8_UNORM
+       || m_vrSubmitImages[0]->info().extent != sourceInfo.extent
+       || m_vrSubmitImages[1]->info().format != VK_FORMAT_R8G8B8A8_UNORM
+       || m_vrSubmitImages[1]->info().extent != sourceInfo.extent) {
+        DxvkImageCreateInfo imageInfo;
+        imageInfo.type = VK_IMAGE_TYPE_2D;
+        imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+        imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+        imageInfo.extent = sourceInfo.extent;
+        imageInfo.numLayers = 1;
+        imageInfo.mipLevels = 1;
+        imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                        | VK_IMAGE_USAGE_SAMPLED_BIT
+                        | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
+                         | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                         | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        imageInfo.access = VK_ACCESS_TRANSFER_READ_BIT
+                         | VK_ACCESS_TRANSFER_WRITE_BIT
+                         | VK_ACCESS_SHADER_READ_BIT
+                         | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                         | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        imageInfo.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        imageInfo.shared = VK_FALSE;
+        imageInfo.debugName = "EZ2VR left submission image";
+        m_vrSubmitImages[0] = m_device->createImage(
+          imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        imageInfo.debugName = "EZ2VR right submission image";
+        m_vrSubmitImages[1] = m_device->createImage(
+          imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        m_vrImageRecreationCount += 1;
+      }
+
+      Rc<DxvkImage> leftImage = m_vrSubmitImages[0];
+      Rc<DxvkImage> rightImage = m_vrSubmitImages[1];
+      m_parent->EmitCs([
+        cLeft = leftImage,
+        cRight = rightImage,
+        cSource = sourceImage
+      ] (DxvkContext* context) {
+        VkImageSubresourceRange subresources = {
+          VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        DxvkImageViewKey dstKey = { };
+        dstKey.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        dstKey.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        dstKey.format = VK_FORMAT_R8G8B8A8_UNORM;
+        dstKey.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        dstKey.mipCount = 1;
+        dstKey.layerCount = 1;
+
+        DxvkImageViewKey srcKey = { };
+        srcKey.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        srcKey.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        srcKey.format = cSource->info().format;
+        srcKey.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+        srcKey.mipCount = 1;
+        srcKey.layerCount = 1;
+
+        VkOffset3D srcOffsets[] = {
+          { 0, 0, 0 },
+          { int32_t(cSource->info().extent.width), int32_t(cSource->info().extent.height), 1 },
+        };
+        VkOffset3D dstOffsets[] = {
+          { 0, 0, 0 },
+          { int32_t(cLeft->info().extent.width), int32_t(cLeft->info().extent.height), 1 },
+        };
+
+        context->blitImageView(cLeft->createView(dstKey), dstOffsets,
+          cSource->createView(srcKey), srcOffsets, VK_FILTER_NEAREST);
+        context->transformImage(cLeft, subresources,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        context->blitImageView(cRight->createView(dstKey), dstOffsets,
+          cSource->createView(srcKey), srcOffsets, VK_FILTER_NEAREST);
+        context->transformImage(cRight, subresources,
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      });
+
+      m_parent->Flush();
+      m_parent->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+
+      deviceLock = D3D9DeviceLock();
+      bool submitted = false;
+      try {
+        submitted = VrInstance::s_instance.submitTexture(
+          m_device, leftImage, rightImage, m_vrImageRecreationCount);
+      } catch (...) {
+        deviceLock = m_parent->LockDevice();
+        throw;
+      }
+      deviceLock = m_parent->LockDevice();
+      return submitted;
+    } catch (const DxvkError& error) {
+      VrInstance::s_instance.setLastError(error.message().c_str());
+      Logger::err(str::format("OpenVR: failed to prepare the D3D9 backbuffer: ", error.message()));
+      return false;
+    }
   }
 
 

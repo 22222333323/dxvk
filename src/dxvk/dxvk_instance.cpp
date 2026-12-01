@@ -215,8 +215,14 @@ namespace dxvk {
     }
 
     for (const auto& provider : m_extProviders) {
-      for (const auto& ext : provider->getInstanceExtensions())
+      for (const auto& ext : provider->getInstanceExtensions()) {
         extensionsEnabled.insert(ext);
+
+        if (provider->getName() == "OpenVR")
+          Logger::info(str::format(
+            "OpenVR: Vulkan instance extension ", ext.extensionName,
+            " included in VkInstance create info"));
+      }
     }
 
     Logger::info("Enabled instance extensions:");

@@ -1,5 +1,13 @@
 LIBRARY D3D9.DLL
 EXPORTS
+  EZ2VR_GetBridgeVersion
+  EZ2VR_IsActive
+  EZ2VR_GetRecommendedRenderTargetSize
+  EZ2VR_SetAutoSubmitBackbuffer
+  EZ2VR_WaitGetPoses
+  EZ2VR_SubmitActiveRT
+  EZ2VR_GetLastError
+
   Direct3DShaderValidatorCreate9 @24
 
   PSGPError @25
