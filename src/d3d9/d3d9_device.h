@@ -812,6 +812,8 @@ namespace dxvk {
       return m_dxvkDevice;
     }
 
+    bool CaptureActiveRenderTarget(int eye, uint32_t srcWidth, uint32_t srcHeight);
+
     D3D9_VK_FORMAT_MAPPING LookupFormat(
       D3D9Format            Format) const;
 

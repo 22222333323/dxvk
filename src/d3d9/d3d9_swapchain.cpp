@@ -7,6 +7,8 @@
 #include "d3d9_hud.h"
 #include "d3d9_window.h"
 
+#include <cstring>
+
 namespace dxvk {
 
   static uint16_t MapGammaControlPoint(float x) {
@@ -62,6 +64,7 @@ namespace dxvk {
       }
     }
 
+    ResetVRResources();
     DestroyBackBuffers();
 
     ResetWindowProc(m_window);
@@ -195,8 +198,68 @@ namespace dxvk {
       if (VrInstance::s_instance.autoSubmitBackbuffer())
         vrSourceImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
       bool vrFrameSubmitted = false;
-      if (vrSourceImage)
-        vrFrameSubmitted = SubmitVRFrame(vrSourceImage, lock);
+      if (vrSourceImage) {
+        Rc<DxvkImage> leftImage;
+        Rc<DxvkImage> rightImage;
+        {
+          std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+          const uint64_t frame = m_vrPresentFrameCount++;
+          const bool leftCaptured = m_eyeCapturedThisFrame[0];
+          const bool rightCaptured = m_eyeCapturedThisFrame[1];
+          if (frame < 5) {
+            Logger::info(str::format(
+              "OpenVR frame ", frame + 1, " before Present: "
+              "CaptureActiveRT(0)=", leftCaptured ? "hit" : "miss",
+              ", CaptureActiveRT(1)=", rightCaptured ? "hit" : "miss",
+              ", both=", leftCaptured && rightCaptured ? "yes" : "no"));
+          }
+          if (leftCaptured && rightCaptured) {
+            std::swap(m_vrSubmitImages, m_vrCaptureImages);
+            leftImage = m_vrSubmitImages[0];
+            rightImage = m_vrSubmitImages[1];
+            m_hadStereoFrame = true;
+            m_missedStereoFrames = 0;
+          }
+          else if (m_hadStereoFrame) {
+            if (m_missedStereoFrames < 16)
+              ++m_missedStereoFrames;
+          }
+          const bool reuseStereoPair = m_hadStereoFrame
+            && m_missedStereoFrames <= 15
+            && m_vrSubmitImages[0] && m_vrSubmitImages[1];
+          if ((!leftCaptured && !rightCaptured && m_hadStereoFrame)
+           || leftCaptured != rightCaptured) {
+            if (m_stereoMissWarningCount < 10) {
+              ++m_stereoMissWarningCount;
+              Logger::warn(str::format(
+                "OpenVR frame ", frame + 1,
+                ": stereo capture miss ", m_missedStereoFrames,
+                " (eye0Captured=", leftCaptured,
+                ", eye1Captured=", rightCaptured,
+                reuseStereoPair ? "); reusing last complete stereo pair"
+                : "); using flat backbuffer"));
+            }
+          }
+          if (!leftCaptured || !rightCaptured) {
+            if (reuseStereoPair) {
+              leftImage = m_vrSubmitImages[0];
+              rightImage = m_vrSubmitImages[1];
+            } else if (m_hadStereoFrame) {
+              m_hadStereoFrame = false;
+              Logger::warn(str::format(
+                "OpenVR frame ", frame + 1,
+                ": stereo capture grace expired after ", m_missedStereoFrames,
+                " frames; reverting to flat backbuffer submission"));
+            }
+          }
+          m_eyeCapturedThisFrame = { false, false };
+        }
+
+        if (leftImage && rightImage)
+          vrFrameSubmitted = SubmitCapturedVRFrame(leftImage, rightImage, lock);
+        else
+          vrFrameSubmitted = SubmitVRFrame(vrSourceImage, lock);
+      }
       const bool skipMonitorPresent = vrFrameSubmitted
         && env::getEnvVar("EZ2_VR_SKIP_MONITOR_PRESENT") == "1";
       if (skipMonitorPresent && !std::exchange(m_loggedMonitorPresentSkip, true))
@@ -634,6 +697,10 @@ namespace dxvk {
           D3DDISPLAYMODEEX*      pFullscreenDisplayMode) {
     D3D9DeviceLock lock = m_parent->LockDevice();
 
+    HRESULT vrResetResult = ResetVRResources();
+    if (FAILED(vrResetResult))
+      return vrResetResult;
+
     HRESULT hr = D3D_OK;
 
     this->NormalizePresentParameters(pPresentParams);
@@ -975,7 +1042,7 @@ namespace dxvk {
   bool D3D9SwapChainEx::SubmitVRFrame(
           const Rc<DxvkImage>& sourceImage,
           D3D9DeviceLock&      deviceLock) {
-    std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+    std::unique_lock<std::mutex> vrSubmitLock(m_vrSubmitMutex);
 
     const DxvkImageCreateInfo& sourceInfo = sourceImage->info();
     if (sourceInfo.type != VK_IMAGE_TYPE_2D || sourceInfo.numLayers != 1) {
@@ -1075,9 +1142,11 @@ namespace dxvk {
         submitted = VrInstance::s_instance.submitTexture(
           m_device, leftImage, rightImage, m_vrImageRecreationCount);
       } catch (...) {
+        vrSubmitLock.unlock();
         deviceLock = m_parent->LockDevice();
         throw;
       }
+      vrSubmitLock.unlock();
       deviceLock = m_parent->LockDevice();
       return submitted;
     } catch (const DxvkError& error) {
@@ -1085,6 +1154,233 @@ namespace dxvk {
       Logger::err(str::format("OpenVR: failed to prepare the D3D9 backbuffer: ", error.message()));
       return false;
     }
+  }
+
+
+  bool D3D9SwapChainEx::CaptureVRImage(
+          D3D9CommonTexture* sourceTexture,
+          int               eye,
+          uint32_t          srcWidth,
+          uint32_t          srcHeight,
+          bool              isBackBuffer) {
+    if (!sourceTexture || (eye != 0 && eye != 1))
+      return false;
+
+    Rc<DxvkImage> sourceImage = sourceTexture->GetImage();
+    if (!sourceImage) {
+      VrInstance::s_instance.setLastError("Active D3D9 render target has no Vulkan image");
+      return false;
+    }
+
+    Rc<DxvkImage> resolveImage;
+    if (sourceImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
+      resolveImage = sourceTexture->GetResolveImage();
+      if (!resolveImage) {
+        VrInstance::s_instance.setLastError("Could not resolve multisampled eye render target");
+        return false;
+      }
+    }
+    const Rc<DxvkImage> copySource = resolveImage ? resolveImage : sourceImage;
+    const DxvkImageCreateInfo& sourceInfo = copySource->info();
+    const DxvkImageCreateInfo& activeRTInfo = sourceImage->info();
+    if (sourceInfo.type != VK_IMAGE_TYPE_2D || sourceInfo.numLayers != 1) {
+      VrInstance::s_instance.setLastError("Unsupported D3D9 eye render target image shape");
+      return false;
+    }
+
+    const VkExtent3D textureExtent = sourceTexture->GetExtent();
+    const uint32_t captureWidth = std::min(
+      srcWidth ? srcWidth : textureExtent.width,
+      std::min(textureExtent.width, sourceInfo.extent.width));
+    const uint32_t captureHeight = std::min(
+      srcHeight ? srcHeight : textureExtent.height,
+      std::min(textureExtent.height, sourceInfo.extent.height));
+    if (!captureWidth || !captureHeight) {
+      VrInstance::s_instance.setLastError("Active D3D9 eye render target has an empty capture rectangle");
+      return false;
+    }
+
+    std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+    Rc<DxvkImage>& eyeImage = m_vrCaptureImages[eye];
+    if (!eyeImage
+     || eyeImage->info().format != VK_FORMAT_R8G8B8A8_UNORM
+     || eyeImage->info().extent.width != captureWidth
+     || eyeImage->info().extent.height != captureHeight
+     || eyeImage->info().extent.depth != 1) {
+      DxvkImageCreateInfo imageInfo;
+      imageInfo.type = VK_IMAGE_TYPE_2D;
+      imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+      imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+      imageInfo.extent = VkExtent3D{ captureWidth, captureHeight, 1 };
+      imageInfo.numLayers = 1;
+      imageInfo.mipLevels = 1;
+      imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                      | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                      | VK_IMAGE_USAGE_SAMPLED_BIT
+                      | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
+                       | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                       | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      imageInfo.access = VK_ACCESS_TRANSFER_READ_BIT
+                       | VK_ACCESS_TRANSFER_WRITE_BIT
+                       | VK_ACCESS_SHADER_READ_BIT
+                       | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                       | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      imageInfo.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      imageInfo.shared = VK_FALSE;
+      imageInfo.debugName = eye == 0
+        ? "EZ2VR left eye transfer image"
+        : "EZ2VR right eye transfer image";
+      eyeImage = m_device->createImage(
+        imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      m_vrImageRecreationCount += 1;
+    }
+
+    Rc<DxvkImage> destinationImage = eyeImage;
+    Rc<DxvkImage> resolveSource = resolveImage;
+    Rc<DxvkImage> multisampledSource = sourceImage;
+    m_parent->EmitCs([
+      cDestination = destinationImage,
+      cSource = copySource,
+      cResolveSource = resolveSource,
+      cMultisampledSource = multisampledSource,
+      cCaptureWidth = captureWidth,
+      cCaptureHeight = captureHeight
+    ] (DxvkContext* context) {
+      VkImageSubresourceRange subresources = {
+        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+      if (cResolveSource) {
+        VkImageResolve resolveRegion = { };
+        resolveRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        resolveRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        resolveRegion.extent = cMultisampledSource->info().extent;
+        context->resolveImage(cResolveSource, cMultisampledSource,
+          resolveRegion, VK_FORMAT_UNDEFINED,
+          VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_NONE);
+      }
+
+      DxvkImageViewKey dstKey = { };
+      dstKey.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      dstKey.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      dstKey.format = VK_FORMAT_R8G8B8A8_UNORM;
+      dstKey.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      dstKey.mipCount = 1;
+      dstKey.layerCount = 1;
+
+      DxvkImageViewKey srcKey = { };
+      srcKey.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      srcKey.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      srcKey.format = cSource->info().format;
+      srcKey.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      srcKey.mipCount = 1;
+      srcKey.layerCount = 1;
+
+      VkOffset3D srcOffsets[] = {
+        { 0, 0, 0 },
+        { int32_t(cCaptureWidth), int32_t(cCaptureHeight), 1 },
+      };
+      VkOffset3D dstOffsets[] = {
+        { 0, 0, 0 },
+        { int32_t(cCaptureWidth), int32_t(cCaptureHeight), 1 },
+      };
+
+      context->blitImageView(cDestination->createView(dstKey), dstOffsets,
+        cSource->createView(srcKey), srcOffsets, VK_FILTER_NEAREST);
+      context->transformImage(cDestination, subresources,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    });
+
+    m_parent->Flush();
+    m_parent->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    m_eyeCapturedThisFrame[eye] = true;
+
+    VkImage sourceHandle = sourceImage->handle();
+    uint64_t imageHandle = 0;
+    static_assert(sizeof(sourceHandle) <= sizeof(imageHandle), "Unexpected VkImage handle size");
+    std::memcpy(&imageHandle, &sourceHandle, sizeof(sourceHandle));
+    const VrCaptureSourceInfo previous = m_vrCaptureSourceInfo[eye];
+    const bool changed = !previous.valid
+      || previous.extent.width != activeRTInfo.extent.width
+      || previous.extent.height != activeRTInfo.extent.height
+      || previous.extent.depth != activeRTInfo.extent.depth
+      || previous.format != activeRTInfo.format
+      || previous.image != sourceHandle
+      || previous.isBackBuffer != isBackBuffer;
+    m_vrCaptureSourceInfo[eye] = {
+      activeRTInfo.extent, activeRTInfo.format, sourceHandle, isBackBuffer, true };
+    if (m_vrPresentFrameCount < 5 || changed) {
+      Logger::info(str::format(
+        "OpenVR frame ", m_vrPresentFrameCount + 1,
+        " capture eye=", eye,
+        " RenderTarget[0]=", isBackBuffer ? "swapchain backbuffer" : "offscreen texture",
+        " VkImage extent(texW,texH)=", activeRTInfo.extent.width, "x", activeRTInfo.extent.height,
+        " captureRect=", captureWidth, "x", captureHeight,
+        " VkFormat=", static_cast<uint32_t>(activeRTInfo.format),
+        " VkImage=", imageHandle,
+        " CaptureActiveRT(0)=", m_eyeCapturedThisFrame[0] ? "hit" : "miss",
+        " CaptureActiveRT(1)=", m_eyeCapturedThisFrame[1] ? "hit" : "miss",
+        " bothBeforePresent=",
+          m_eyeCapturedThisFrame[0] && m_eyeCapturedThisFrame[1] ? "yes" : "no"));
+    }
+    return true;
+  }
+
+
+  bool D3D9SwapChainEx::SubmitCapturedVRFrame(
+          const Rc<DxvkImage>& leftImage,
+          const Rc<DxvkImage>& rightImage,
+          D3D9DeviceLock&      deviceLock) {
+    bool submitted = false;
+    try {
+      {
+        std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+        m_parent->Flush();
+        m_parent->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+
+        deviceLock = D3D9DeviceLock();
+        submitted = VrInstance::s_instance.submitTexture(
+          m_device, leftImage, rightImage, m_vrImageRecreationCount);
+      }
+    } catch (...) {
+      deviceLock = m_parent->LockDevice();
+      throw;
+    }
+    deviceLock = m_parent->LockDevice();
+    return submitted;
+  }
+
+
+  HRESULT D3D9SwapChainEx::ResetVRResources() {
+    std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+    if (!m_vrSubmitImages[0] && !m_vrSubmitImages[1]
+     && !m_vrCaptureImages[0] && !m_vrCaptureImages[1]
+     && !m_eyeCapturedThisFrame[0] && !m_eyeCapturedThisFrame[1]) {
+      m_vrCaptureSourceInfo = { };
+      m_vrPresentFrameCount = 0;
+      m_hadStereoFrame = false;
+      m_missedStereoFrames = 0;
+      return D3D_OK;
+    }
+
+    m_parent->Flush();
+    m_parent->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+    const VkResult idleResult = m_device->waitForIdle();
+    if (idleResult != VK_SUCCESS) {
+      Logger::err(str::format(
+        "OpenVR: failed to drain device before clearing eye images: ", idleResult));
+      return D3DERR_DEVICELOST;
+    }
+
+    m_vrSubmitImages = { };
+    m_vrCaptureImages = { };
+    m_eyeCapturedThisFrame = { false, false };
+    m_vrCaptureSourceInfo = { };
+    m_vrPresentFrameCount = 0;
+    m_hadStereoFrame = false;
+    m_missedStereoFrames = 0;
+    m_stereoMissWarningCount = 0;
+    return D3D_OK;
   }
 
 
@@ -1115,6 +1411,13 @@ namespace dxvk {
 
 
   void D3D9SwapChainEx::DestroyBackBuffers() {
+    {
+      std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+      m_eyeCapturedThisFrame = { false, false };
+      m_hadStereoFrame = false;
+      m_missedStereoFrames = 0;
+    }
+
     for (auto& backBuffer : m_backBuffers)
       backBuffer->ClearContainer();
 

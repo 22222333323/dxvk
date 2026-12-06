@@ -3,9 +3,13 @@ EXPORTS
   EZ2VR_GetBridgeVersion
   EZ2VR_IsActive
   EZ2VR_GetRecommendedRenderTargetSize
+  EZ2VR_GetProjectionRaw
+  EZ2VR_GetEyeToHeadTransform
+  EZ2VR_GetHmdPose
   EZ2VR_SetAutoSubmitBackbuffer
   EZ2VR_WaitGetPoses
   EZ2VR_SubmitActiveRT
+  EZ2VR_CaptureActiveRT
   EZ2VR_GetLastError
 
   Direct3DShaderValidatorCreate9 @24

@@ -128,6 +128,14 @@ namespace dxvk {
 
     HRESULT SetDialogBoxMode(bool bEnableDialogs);
 
+    bool CaptureVRImage(
+      D3D9CommonTexture* sourceTexture,
+      int                eye,
+      uint32_t           srcWidth,
+      uint32_t           srcHeight,
+      bool               isBackBuffer);
+    HRESULT ResetVRResources();
+
     D3D9Surface* GetBackBuffer(UINT iBackBuffer);
 
     const D3DPRESENT_PARAMETERS* GetPresentParams() const { return &m_presentParams; }
@@ -150,7 +158,21 @@ namespace dxvk {
 
     Rc<DxvkDevice>            m_device;
     std::array<Rc<DxvkImage>, 2> m_vrSubmitImages;
+    std::array<Rc<DxvkImage>, 2> m_vrCaptureImages;
     std::mutex                m_vrSubmitMutex;
+    std::array<bool, 2>        m_eyeCapturedThisFrame = { false, false };
+    bool                      m_hadStereoFrame = false;
+    uint32_t                  m_missedStereoFrames = 0;
+    uint32_t                  m_stereoMissWarningCount = 0;
+    struct VrCaptureSourceInfo {
+      VkExtent3D extent = { 0u, 0u, 0u };
+      VkFormat format = VK_FORMAT_UNDEFINED;
+      VkImage image = VK_NULL_HANDLE;
+      bool isBackBuffer = false;
+      bool valid = false;
+    };
+    std::array<VrCaptureSourceInfo, 2> m_vrCaptureSourceInfo = { };
+    uint64_t                  m_vrPresentFrameCount = 0;
     uint64_t                  m_vrImageRecreationCount = 0;
     bool                      m_loggedMonitorPresentSkip = false;
     Rc<DxvkSwapchainBlitter>  m_blitter;
@@ -196,6 +218,10 @@ namespace dxvk {
 
     void PresentImage(UINT PresentInterval, bool SkipMonitorPresent);
     bool SubmitVRFrame(const Rc<DxvkImage>& sourceImage, D3D9DeviceLock& deviceLock);
+    bool SubmitCapturedVRFrame(
+      const Rc<DxvkImage>& leftImage,
+      const Rc<DxvkImage>& rightImage,
+      D3D9DeviceLock&      deviceLock);
 
     Rc<Presenter> CreatePresenter(
             HWND                Window,

@@ -3,7 +3,11 @@
 #include "d3d9_annotation.h"
 #include "d3d9_common_texture.h"
 #include "d3d9_interface.h"
+#include "d3d9_surface.h"
 #include "d3d9_swapchain.h"
+#include "../dxvk/dxvk_openvr.h"
+
+#include <mutex>
 #include "d3d9_caps.h"
 #include "d3d9_util.h"
 #include "d3d9_texture.h"
@@ -31,6 +35,9 @@
 #endif
 
 namespace dxvk {
+
+  static std::mutex g_vrActiveDeviceMutex;
+  static D3D9DeviceEx* g_vrActiveDevice = nullptr;
 
   D3D9DeviceEx::D3D9DeviceEx(
           D3D9InterfaceEx*       pParent,
@@ -151,10 +158,21 @@ namespace dxvk {
     BindFFUbershader<D3D9ShaderType::PixelShader>();
 
     m_unlockAdditionalFormats = m_parent->HasFormatsUnlocked();
+
+    {
+      std::lock_guard<std::mutex> lock(g_vrActiveDeviceMutex);
+      g_vrActiveDevice = this;
+    }
   }
 
 
   D3D9DeviceEx::~D3D9DeviceEx() {
+    {
+      std::lock_guard<std::mutex> lock(g_vrActiveDeviceMutex);
+      if (g_vrActiveDevice == this)
+        g_vrActiveDevice = nullptr;
+    }
+
     // Avoids hanging when in this state, see comment
     // in DxvkDevice::~DxvkDevice.
     if (this_thread::isInModuleDetachment())
@@ -459,6 +477,14 @@ namespace dxvk {
 
       if (unlikely(FAILED(hr)))
         return hr;
+    }
+
+    if (m_implicitSwapchain != nullptr) {
+      hr = m_implicitSwapchain->ResetVRResources();
+      if (unlikely(FAILED(hr))) {
+        m_deviceLostState = D3D9DeviceLostState::NotReset;
+        return hr;
+      }
     }
 
     if (!m_d3dCompatibility.test(D3DCompatibility::D3D9Ex)) {
@@ -1793,6 +1819,65 @@ namespace dxvk {
     *ppRenderTarget = m_state.renderTargets[RenderTargetIndex].ref();
 
     return D3D_OK;
+  }
+
+
+  bool D3D9DeviceEx::CaptureActiveRenderTarget(
+          int      eye,
+          uint32_t srcWidth,
+          uint32_t srcHeight) {
+    if (eye != 0 && eye != 1) {
+      VrInstance::s_instance.setLastError("Invalid eye index");
+      return false;
+    }
+
+    D3D9DeviceLock lock = LockDevice();
+    D3D9Surface* renderTarget = m_state.renderTargets[0].ptr();
+    if (!renderTarget || renderTarget->IsNull() || !m_implicitSwapchain) {
+      VrInstance::s_instance.setLastError("No active D3D9 color render target is bound");
+      return false;
+    }
+
+    D3D9CommonTexture* texture = renderTarget->GetCommonTexture();
+    if (!texture || !texture->GetImage()) {
+      VrInstance::s_instance.setLastError("Active D3D9 color render target has no Vulkan image");
+      return false;
+    }
+    bool isBackBuffer = false;
+    const D3DPRESENT_PARAMETERS* presentParams = m_implicitSwapchain->GetPresentParams();
+    for (UINT i = 0; i < presentParams->BackBufferCount; i++) {
+      if (m_implicitSwapchain->GetBackBuffer(i) == renderTarget) {
+        isBackBuffer = true;
+        break;
+      }
+    }
+    return m_implicitSwapchain->CaptureVRImage(
+      texture, eye, srcWidth, srcHeight, isBackBuffer);
+  }
+
+
+  extern "C" int __cdecl EZ2VR_CaptureActiveRT(
+          int      eye,
+          uint32_t srcWidth,
+          uint32_t srcHeight) {
+    std::lock_guard<std::mutex> lock(g_vrActiveDeviceMutex);
+    if (eye != 0 && eye != 1) {
+      VrInstance::s_instance.setLastError("Invalid eye index");
+      return 0;
+    }
+    if (!g_vrActiveDevice) {
+      VrInstance::s_instance.setLastError("No active D3D9 device is available for eye capture");
+      return 0;
+    }
+
+    try {
+      return g_vrActiveDevice->CaptureActiveRenderTarget(
+        eye, srcWidth, srcHeight) ? 1 : 0;
+    } catch (const DxvkError& error) {
+      VrInstance::s_instance.setLastError(error.message().c_str());
+      Logger::err(str::format("OpenVR: eye capture failed: ", error.message()));
+      return 0;
+    }
   }
 
 

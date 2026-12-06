@@ -255,6 +255,15 @@ namespace dxvk {
       return false;
     }
 
+    {
+      std::lock_guard<std::mutex> poseLock(m_poseMutex);
+      const TrackedDevicePose_t& hmdPose = m_poses[k_unTrackedDeviceIndex_Hmd];
+      if (hmdPose.bPoseIsValid) {
+        m_cachedHmdPose = hmdPose.mDeviceToAbsoluteTracking;
+        m_cachedHmdPoseValid = true;
+      }
+    }
+
     return true;
   }
 
@@ -270,7 +279,7 @@ namespace dxvk {
         Logger::info("OpenVR: deferring initial WaitGetPoses until the DXVK graphics queue is available");
         m_loggedDeferredPoseWait = true;
       }
-      return m_active && m_compositor;
+      return false;
     }
 
     VkQueue graphicsQueue = m_device->queues().graphics.queueHandle;
@@ -349,7 +358,9 @@ namespace dxvk {
     VkResult preSubmitQueueIdleResult = VK_SUCCESS;
     VkResult postSubmitQueueIdleResult = VK_SUCCESS;
     VkResult deviceIdleResult = VK_SUCCESS;
-    if (m_waitError == EVRCompositorError_VRCompositorError_None && hasGraphicsQueue) {
+    if (m_waitedForFrame
+     && m_waitError == EVRCompositorError_VRCompositorError_None
+     && hasGraphicsQueue) {
       deviceIdleResult = device->waitForIdle();
       if (deviceIdleResult == VK_SUCCESS) {
         auto createTexture = [&] (const Rc<DxvkImage>& image, VRVulkanTextureData_t& data, Texture_t& texture) {
@@ -380,26 +391,23 @@ namespace dxvk {
         device->lockSubmission();
         preSubmitQueueIdleResult = device->vkd()->vkQueueWaitIdle(queues.graphics.queueHandle);
         if (preSubmitQueueIdleResult == VK_SUCCESS) {
-          const bool posesReady = m_waitedForFrame
-            ? m_waitError == EVRCompositorError_VRCompositorError_None
-            : waitGetPosesLocked();
-          if (posesReady) {
-            EVRCompositorError left = m_compositor->Submit(
-              EVREye_Eye_Left, &leftTexture, nullptr, EVRSubmitFlags_Submit_Default);
-            EVRCompositorError right = m_compositor->Submit(
-              EVREye_Eye_Right, &rightTexture, nullptr, EVRSubmitFlags_Submit_Default);
-            m_compositor->PostPresentHandoff();
-            leftCode = static_cast<int>(left);
-            rightCode = static_cast<int>(right);
-            postSubmitQueueIdleResult = device->vkd()->vkQueueWaitIdle(queues.graphics.queueHandle);
-          }
+          EVRCompositorError left = m_compositor->Submit(
+            EVREye_Eye_Left, &leftTexture, nullptr, EVRSubmitFlags_Submit_Default);
+          EVRCompositorError right = m_compositor->Submit(
+            EVREye_Eye_Right, &rightTexture, nullptr, EVRSubmitFlags_Submit_Default);
+          m_compositor->PostPresentHandoff();
+          leftCode = static_cast<int>(left);
+          rightCode = static_cast<int>(right);
+          postSubmitQueueIdleResult = device->vkd()->vkQueueWaitIdle(queues.graphics.queueHandle);
         }
         device->unlockSubmission();
       }
     }
 
+    const bool waitedForFrame = m_waitedForFrame;
     m_waitedForFrame = false;
     bool failed = !hasGraphicsQueue
+               || !waitedForFrame
                || m_waitError != EVRCompositorError_VRCompositorError_None
                || deviceIdleResult != VK_SUCCESS
                || leftCode != static_cast<int>(EVRCompositorError_VRCompositorError_None)
@@ -409,7 +417,8 @@ namespace dxvk {
     if (failed) {
       std::string diagnostic = str::format(
         "OpenVR frame ", m_frameIndex,
-        ": WaitGetPoses=", static_cast<int>(m_waitError),
+        ": posesWaited=", waitedForFrame,
+        ", WaitGetPoses=", static_cast<int>(m_waitError),
         ", deviceWaitIdle=", static_cast<int>(deviceIdleResult),
         ", image(L)=", leftImage->handle(), " image(R)=", rightImage->handle(),
         ", format(L/R)=", static_cast<uint32_t>(leftImage->info().format), "/",
@@ -433,7 +442,8 @@ namespace dxvk {
     if (m_frameIndex <= 5) {
       Logger::info(str::format(
         "OpenVR frame ", m_frameIndex,
-        ": WaitGetPoses=", static_cast<int>(m_waitError),
+        ": posesWaited=", waitedForFrame,
+        ", WaitGetPoses=", static_cast<int>(m_waitError),
         ", deviceWaitIdle=", static_cast<int>(deviceIdleResult),
         ", image(L)=", leftImage->handle(), " image(R)=", rightImage->handle(),
         ", format(L/R)=", static_cast<uint32_t>(leftImage->info().format), "/",
@@ -468,6 +478,46 @@ namespace dxvk {
   }
 
 
+  int VrInstance::getProjectionRaw(int eye, float* left, float* right, float* top, float* bottom) {
+    if ((eye != 0 && eye != 1) || !left || !right || !top || !bottom)
+      return 0;
+
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
+    if (!m_active || !m_system)
+      return 0;
+
+    m_system->GetProjectionRaw(eye == 0 ? EVREye_Eye_Left : EVREye_Eye_Right,
+      left, right, top, bottom);
+    return 1;
+  }
+
+
+  int VrInstance::getEyeToHeadTransform(int eye, float outMat3x4[12]) {
+    if ((eye != 0 && eye != 1) || !outMat3x4)
+      return 0;
+
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
+    if (!m_active || !m_system)
+      return 0;
+
+    HmdMatrix34_t transform = m_system->GetEyeToHeadTransform(
+      eye == 0 ? EVREye_Eye_Left : EVREye_Eye_Right);
+    std::memcpy(outMat3x4, transform.m, sizeof(transform.m));
+    return 1;
+  }
+
+
+  int VrInstance::getHmdPose(float outMat3x4[12], int* outPoseValid) {
+    if (!outMat3x4 || !outPoseValid)
+      return 0;
+
+    std::lock_guard<std::mutex> poseLock(m_poseMutex);
+    std::memcpy(outMat3x4, m_cachedHmdPose.m, sizeof(m_cachedHmdPose.m));
+    *outPoseValid = m_cachedHmdPoseValid ? 1 : 0;
+    return 1;
+  }
+
+
   void VrInstance::getLastError(char* buffer, uint32_t bufferSize) {
     if (!buffer || !bufferSize)
       return;
@@ -495,6 +545,11 @@ namespace dxvk {
 
 
   void VrInstance::shutdown() {
+    {
+      std::lock_guard<std::mutex> poseLock(m_poseMutex);
+      m_cachedHmdPoseValid = false;
+    }
+
     if (m_initializedOpenVr && g_vrFunctions.shutdownInternal)
       g_vrFunctions.shutdownInternal();
 
@@ -555,6 +610,22 @@ namespace dxvk {
 
   extern "C" void __cdecl EZ2VR_GetRecommendedRenderTargetSize(uint32_t* width, uint32_t* height) {
     VrInstance::s_instance.getRecommendedRenderTargetSize(width, height);
+  }
+
+
+  extern "C" int __cdecl EZ2VR_GetProjectionRaw(
+      int eye, float* left, float* right, float* top, float* bottom) {
+    return VrInstance::s_instance.getProjectionRaw(eye, left, right, top, bottom);
+  }
+
+
+  extern "C" int __cdecl EZ2VR_GetEyeToHeadTransform(int eye, float outMat3x4[12]) {
+    return VrInstance::s_instance.getEyeToHeadTransform(eye, outMat3x4);
+  }
+
+
+  extern "C" int __cdecl EZ2VR_GetHmdPose(float outMat3x4[12], int* outPoseValid) {
+    return VrInstance::s_instance.getHmdPose(outMat3x4, outPoseValid);
   }
 
 

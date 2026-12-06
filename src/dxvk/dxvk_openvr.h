@@ -57,6 +57,9 @@ namespace dxvk {
     bool autoSubmitBackbuffer();
     void setAutoSubmitBackbuffer(bool enabled);
     bool waitGetPoses();
+    int getProjectionRaw(int eye, float* left, float* right, float* top, float* bottom);
+    int getEyeToHeadTransform(int eye, float outMat3x4[12]);
+    int getHmdPose(float outMat3x4[12], int* outPoseValid);
     bool submitTexture(
       const Rc<DxvkDevice>& device,
       const Rc<DxvkImage>& leftImage,
@@ -72,6 +75,7 @@ namespace dxvk {
   private:
 
     dxvk::mutex           m_mutex;
+    std::mutex            m_poseMutex;
     struct VR_IVRSystem_FnTable* m_system = nullptr;
     struct VR_IVRCompositor_FnTable* m_compositor = nullptr;
     HMODULE               m_ovrApi     = nullptr;
@@ -90,6 +94,8 @@ namespace dxvk {
     uint64_t m_frameIndex = 0;
     std::string m_lastError;
     std::array<TrackedDevicePose_t, k_unMaxTrackedDeviceCount> m_poses = { };
+    HmdMatrix34_t         m_cachedHmdPose = { };
+    bool                  m_cachedHmdPoseValid = false;
 
     DxvkExtensionList              m_insExtensions;
     std::vector<DxvkExtensionList> m_devExtensions;
