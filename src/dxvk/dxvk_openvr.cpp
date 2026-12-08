@@ -158,6 +158,9 @@ namespace dxvk {
         return false;
       }
 
+      m_compositor->SetTrackingSpace(ETrackingUniverseOrigin_TrackingUniverseStanding);
+      Logger::info("OpenVR: tracking space set to Standing");
+
       uint32_t width = 0;
       uint32_t height = 0;
       m_system->GetRecommendedRenderTargetSize(&width, &height);
