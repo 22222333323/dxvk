@@ -29,6 +29,7 @@
 #include "d3d9_initializer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #ifdef MSC_VER
 #pragma fenv_access (on)
@@ -38,6 +39,8 @@ namespace dxvk {
 
   static std::mutex g_vrActiveDeviceMutex;
   static D3D9DeviceEx* g_vrActiveDevice = nullptr;
+  static std::atomic<uint32_t> g_vrCaptureThreadDiagnosticCount = { 0 };
+  static std::atomic<uint32_t> g_vrCaptureFailureDiagnosticCount = { 0 };
 
   D3D9DeviceEx::D3D9DeviceEx(
           D3D9InterfaceEx*       pParent,
@@ -1843,6 +1846,15 @@ namespace dxvk {
       VrInstance::s_instance.setLastError("Active D3D9 color render target has no Vulkan image");
       return false;
     }
+    if (g_vrCaptureThreadDiagnosticCount.fetch_add(1, std::memory_order_relaxed) < 8) {
+      const VkExtent3D extent = texture->GetExtent();
+      Logger::info(str::format(
+        "OpenVR CaptureActiveRT eye=", eye,
+        " thread=", GetCurrentThreadId(),
+        " D3D9 RenderTarget[0]=", reinterpret_cast<uintptr_t>(renderTarget),
+        " extent=", extent.width, "x", extent.height,
+        " requested=", srcWidth, "x", srcHeight));
+    }
     bool isBackBuffer = false;
     const D3DPRESENT_PARAMETERS* presentParams = m_implicitSwapchain->GetPresentParams();
     for (UINT i = 0; i < presentParams->BackBufferCount; i++) {
@@ -1871,11 +1883,28 @@ namespace dxvk {
     }
 
     try {
-      return g_vrActiveDevice->CaptureActiveRenderTarget(
-        eye, srcWidth, srcHeight) ? 1 : 0;
+      const bool captured = g_vrActiveDevice->CaptureActiveRenderTarget(
+        eye, srcWidth, srcHeight);
+      if (!captured
+       && g_vrCaptureFailureDiagnosticCount.fetch_add(1, std::memory_order_relaxed) < 8) {
+        char error[512] = { };
+        VrInstance::s_instance.getLastError(error, sizeof(error));
+        Logger::warn(str::format(
+          "OpenVR CaptureActiveRT failed eye=", eye,
+          " thread=", GetCurrentThreadId(),
+          " requested=", srcWidth, "x", srcHeight,
+          " error=", error));
+      }
+      return captured ? 1 : 0;
     } catch (const DxvkError& error) {
       VrInstance::s_instance.setLastError(error.message().c_str());
-      Logger::err(str::format("OpenVR: eye capture failed: ", error.message()));
+      if (g_vrCaptureFailureDiagnosticCount.fetch_add(1, std::memory_order_relaxed) < 8) {
+        Logger::err(str::format(
+          "OpenVR: eye capture failed eye=", eye,
+          " thread=", GetCurrentThreadId(),
+          " requested=", srcWidth, "x", srcHeight,
+          " error=", error.message()));
+      }
       return 0;
     }
   }
