@@ -1,0 +1,68 @@
+{
+  "controller_type": "oculus_touch",
+  "name": "EZ2 VR - Quest Touch",
+  "description": "HL2VR-style controls for Oculus and Quest Touch controllers",
+  "bindings": {
+    "/actions/gameplay": {
+      "sources": [
+        {
+          "path": "/user/hand/left/input/joystick",
+          "mode": "joystick",
+          "inputs": {
+            "position": { "output": "/actions/gameplay/in/move" },
+            "click": { "output": "/actions/gameplay/in/sprint" }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/joystick",
+          "mode": "joystick",
+          "inputs": { "position": { "output": "/actions/gameplay/in/turn" } }
+        },
+        {
+          "path": "/user/hand/right/input/trigger",
+          "mode": "trigger",
+          "inputs": { "pull": { "output": "/actions/gameplay/in/fire" } }
+        },
+        {
+          "path": "/user/hand/left/input/trigger",
+          "mode": "trigger",
+          "parameters": { "click_activate_threshold": "0.55", "click_deactivate_threshold": "0.45" },
+          "inputs": {
+            "pull": { "output": "/actions/gameplay/in/lefttrigger" },
+            "click": { "output": "/actions/gameplay/in/weaponnext" }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/grip",
+          "mode": "trigger",
+          "inputs": { "click": { "output": "/actions/gameplay/in/use" } }
+        },
+        {
+          "path": "/user/hand/left/input/grip",
+          "mode": "trigger",
+          "inputs": { "click": { "output": "/actions/gameplay/in/kick" } }
+        },
+        {
+          "path": "/user/hand/right/input/a",
+          "mode": "button",
+          "inputs": { "click": { "output": "/actions/gameplay/in/altfire" } }
+        },
+        {
+          "path": "/user/hand/right/input/b",
+          "mode": "button",
+          "inputs": { "click": { "output": "/actions/gameplay/in/reload" } }
+        },
+        {
+          "path": "/user/hand/left/input/x",
+          "mode": "button",
+          "inputs": { "click": { "output": "/actions/gameplay/in/flashlight" } }
+        },
+        {
+          "path": "/user/hand/left/input/y",
+          "mode": "button",
+          "inputs": { "click": { "output": "/actions/gameplay/in/menu" } }
+        }
+      ]
+    }
+  }
+}

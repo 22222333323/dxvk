@@ -21,6 +21,7 @@ namespace dxvk {
 
   class D3D9Surface;
   class D3D9SwapChainEx;
+  struct VrPresentDiagnostic;
 
   class D3D9VkExtSwapchain final : public ID3D9VkExtSwapchain {
   public:
@@ -159,6 +160,8 @@ namespace dxvk {
     Rc<DxvkDevice>            m_device;
     std::array<Rc<DxvkImage>, 2> m_vrSubmitImages;
     std::array<Rc<DxvkImage>, 2> m_vrCaptureImages;
+    std::array<Rc<DxvkImage>, 2> m_vrNeutralImages;
+    Rc<DxvkImage>             m_vrOverlayImage;
     std::mutex                m_vrSubmitMutex;
     std::array<bool, 2>        m_eyeCapturedThisFrame = { false, false };
     bool                      m_hadStereoFrame = false;
@@ -217,11 +220,17 @@ namespace dxvk {
     D3D9VkExtSwapchain m_swapchainExt;
 
     void PresentImage(UINT PresentInterval, bool SkipMonitorPresent);
-    bool SubmitVRFrame(const Rc<DxvkImage>& sourceImage, D3D9DeviceLock& deviceLock);
+    bool SubmitVRFrame(const Rc<DxvkImage>& sourceImage, D3D9DeviceLock& deviceLock,
+      VrPresentDiagnostic& diagnostic);
+    Rc<DxvkImage> PrepareVRMenuFrame(D3D9CommonTexture* backBuffer);
+    void EnsureVRNeutralEyes(VkExtent3D extent);
     bool SubmitCapturedVRFrame(
       const Rc<DxvkImage>& leftImage,
       const Rc<DxvkImage>& rightImage,
-      D3D9DeviceLock&      deviceLock);
+      const Rc<DxvkImage>& menuImage,
+      bool                 allowImplicitPoseWait,
+      D3D9DeviceLock&      deviceLock,
+      VrPresentDiagnostic& diagnostic);
 
     Rc<Presenter> CreatePresenter(
             HWND                Window,

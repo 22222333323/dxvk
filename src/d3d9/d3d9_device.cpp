@@ -184,6 +184,9 @@ namespace dxvk {
     ExecuteFlush(true);
     SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
 
+    // The swapchain drains VR copies during destruction; keep the CS and initializer alive.
+    std::exchange(m_implicitSwapchain, nullptr);
+
     if (m_annotation)
       delete m_annotation;
 

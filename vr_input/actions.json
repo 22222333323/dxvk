@@ -1,0 +1,44 @@
+{
+  "default_bindings": [
+    { "controller_type": "oculus_touch", "binding_url": "bindings_oculus_touch.json" }
+  ],
+  "action_sets": [
+    { "name": "/actions/gameplay", "usage": "leftright" }
+  ],
+  "actions": [
+    { "name": "/actions/gameplay/in/move", "type": "vector2" },
+    { "name": "/actions/gameplay/in/turn", "type": "vector2" },
+    { "name": "/actions/gameplay/in/fire", "type": "vector1" },
+    { "name": "/actions/gameplay/in/lefttrigger", "type": "vector1" },
+    { "name": "/actions/gameplay/in/altfire", "type": "boolean" },
+    { "name": "/actions/gameplay/in/use", "type": "boolean" },
+    { "name": "/actions/gameplay/in/reload", "type": "boolean" },
+    { "name": "/actions/gameplay/in/jump", "type": "boolean" },
+    { "name": "/actions/gameplay/in/crouch", "type": "boolean" },
+    { "name": "/actions/gameplay/in/sprint", "type": "boolean" },
+    { "name": "/actions/gameplay/in/flashlight", "type": "boolean" },
+    { "name": "/actions/gameplay/in/menu", "type": "boolean" },
+    { "name": "/actions/gameplay/in/weaponnext", "type": "boolean" },
+    { "name": "/actions/gameplay/in/kick", "type": "boolean" }
+  ],
+  "localization": [
+    {
+      "language_tag": "en_us",
+      "/actions/gameplay": "EZ2 VR",
+      "/actions/gameplay/in/move": "Move",
+      "/actions/gameplay/in/turn": "Turn / Jump / Crouch",
+      "/actions/gameplay/in/fire": "Fire / Menu Click",
+      "/actions/gameplay/in/lefttrigger": "Left Trigger",
+      "/actions/gameplay/in/altfire": "Alternate Fire",
+      "/actions/gameplay/in/use": "Use",
+      "/actions/gameplay/in/reload": "Reload",
+      "/actions/gameplay/in/jump": "Jump (optional binding)",
+      "/actions/gameplay/in/crouch": "Toggle Crouch (optional binding)",
+      "/actions/gameplay/in/sprint": "Sprint",
+      "/actions/gameplay/in/flashlight": "Flashlight",
+      "/actions/gameplay/in/menu": "Menu",
+      "/actions/gameplay/in/weaponnext": "Next Weapon",
+      "/actions/gameplay/in/kick": "Kick (reserved)"
+    }
+  ]
+}

@@ -116,19 +116,48 @@ namespace dxvk {
     const RGNDATA* pDirtyRegion,
           DWORD    dwFlags) {
     D3D9DeviceLock lock = m_parent->LockDevice();
+    const uint64_t frame = ++m_vrPresentFrameCount;
+    VrPresentDiagnostic vrDiagnostic;
+    const char* vrPath = nullptr;
+    bool logVrFrame = frame <= 5;
+    auto logVrPresent = [&] {
+      if (!std::exchange(logVrFrame, false))
+        return;
+      auto formatCode = [] (int code) {
+        return code < 0 ? std::string("not_called") : str::format(code);
+      };
+      Logger::info(str::format(
+        "OpenVR Present frame ", frame, " (swapchain ", static_cast<const void*>(this), "): ",
+        vrDiagnostic.skipReason ? "SKIPPED: " : "",
+        vrDiagnostic.skipReason ? vrDiagnostic.skipReason : vrPath,
+        ", WaitGetPoses=", formatCode(vrDiagnostic.waitCode),
+        ", WaitGetPoses(next)=", formatCode(vrDiagnostic.nextWaitCode),
+        ", Submit(L)=", formatCode(vrDiagnostic.leftCode),
+        ", Submit(R)=", formatCode(vrDiagnostic.rightCode),
+        ", SetOverlayTexture=", formatCode(vrDiagnostic.setOverlayTextureCode),
+        ", ShowOverlay=", formatCode(vrDiagnostic.showOverlayCode),
+        vrDiagnostic.overlayStatus ? ", overlay: " : "",
+        vrDiagnostic.overlayStatus ? vrDiagnostic.overlayStatus : ""));
+    };
 
     m_parent->SetMostRecentlyUsedSwapchain(this);
 
-    if (unlikely(m_parent->IsDeviceLost()))
+    if (unlikely(m_parent->IsDeviceLost())) {
+      vrDiagnostic.skipReason = "D3D9 device is lost";
+      logVrPresent();
       return D3DERR_DEVICELOST;
+    }
 
     // If we have no backbuffers, error out.
     // This handles the case where a ::Reset failed due to OOM
     // or whatever.
     // I am not sure what the actual HRESULT returned here is
     // or should be, but it is better than crashing... probably!
-    if (m_backBuffers.empty())
+    if (m_backBuffers.empty()) {
+      vrDiagnostic.skipReason = "swapchain has no backbuffers";
+      logVrPresent();
       return D3D_OK;
+    }
 
     uint32_t presentInterval = m_presentParams.PresentationInterval;
 
@@ -155,8 +184,11 @@ namespace dxvk {
       m_displayRefreshRateDirty = true;
     }
 
-    if (!UpdateWindowCtx())
+    if (!UpdateWindowCtx()) {
+      vrDiagnostic.skipReason = "swapchain has no window context";
+      logVrPresent();
       return D3D_OK;
+    }
 
     if (options->deferSurfaceCreation && IsDeviceReset(m_wctx))
       m_wctx->presenter->invalidateSurface();
@@ -187,31 +219,53 @@ namespace dxvk {
 
 #ifdef _WIN32
     const bool useGDIFallback = m_partialCopy && !SwapWithFrontBuffer();
-    if (useGDIFallback)
-      return PresentImageGDI(m_window);
+#else
+    const bool useGDIFallback = false;
 #endif
 
     try {
-      UpdateWindowedRefreshRate();
-      UpdateTargetFrameRate(presentInterval);
-      Rc<DxvkImage> vrSourceImage;
-      if (VrInstance::s_instance.autoSubmitBackbuffer())
-        vrSourceImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
+      if (!useGDIFallback) {
+        UpdateWindowedRefreshRate();
+        UpdateTargetFrameRate(presentInterval);
+      }
+
+      auto& vr = VrInstance::s_instance;
       bool vrFrameSubmitted = false;
-      if (vrSourceImage) {
+      if (vr.isActive()) {
+        const bool vrMenuActive = vr.menuOverlayActive();
+        const bool autoBackbuffer = vr.autoSubmitBackbuffer();
+        auto* vrBackBuffer = m_backBuffers[0]->GetCommonTexture();
+        Rc<DxvkImage> vrSourceImage = vrBackBuffer ? vrBackBuffer->GetImage() : nullptr;
         Rc<DxvkImage> leftImage;
         Rc<DxvkImage> rightImage;
+        Rc<DxvkImage> menuImage;
+        bool neutralEyes = false;
         {
           std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
-          const uint64_t frame = m_vrPresentFrameCount++;
           const bool leftCaptured = m_eyeCapturedThisFrame[0];
           const bool rightCaptured = m_eyeCapturedThisFrame[1];
-          if (frame < 5) {
+          if (vrMenuActive) {
+            if (vrSourceImage) {
+              try {
+                menuImage = PrepareVRMenuFrame(vrBackBuffer);
+                if (!(leftCaptured && rightCaptured))
+                  EnsureVRNeutralEyes(menuImage->info().extent);
+              } catch (const DxvkError& error) {
+                menuImage = nullptr;
+                vrDiagnostic.overlayStatus = "menu image preparation failed";
+                Logger::err(str::format("OpenVR: failed to prepare menu images: ", error.message()));
+              }
+            } else {
+              vrDiagnostic.overlayStatus = "backbuffer has no Vulkan image";
+            }
+          }
+          if (logVrFrame) {
             Logger::info(str::format(
-              "OpenVR frame ", frame + 1, " before Present: "
+              "OpenVR Present frame ", frame, " selection: "
               "CaptureActiveRT(0)=", leftCaptured ? "hit" : "miss",
               ", CaptureActiveRT(1)=", rightCaptured ? "hit" : "miss",
-              ", both=", leftCaptured && rightCaptured ? "yes" : "no"));
+              ", menuOverlayActive=", vrMenuActive,
+              ", autoSubmitBackbuffer=", autoBackbuffer));
           }
           if (leftCaptured && rightCaptured) {
             std::swap(m_vrSubmitImages, m_vrCaptureImages);
@@ -232,34 +286,58 @@ namespace dxvk {
             if (m_stereoMissWarningCount < 10) {
               ++m_stereoMissWarningCount;
               Logger::warn(str::format(
-                "OpenVR frame ", frame + 1,
+                "OpenVR Present frame ", frame,
                 ": stereo capture miss ", m_missedStereoFrames,
                 " (eye0Captured=", leftCaptured,
                 ", eye1Captured=", rightCaptured,
-                reuseStereoPair ? "); reusing last complete stereo pair"
-                : "); using flat backbuffer"));
+                menuImage ? "); submitting neutral menu eyes"
+                : reuseStereoPair ? "); reusing last complete stereo pair"
+                : autoBackbuffer ? "); trying flat backbuffer"
+                : "); flat backbuffer disabled"));
             }
           }
           if (!leftCaptured || !rightCaptured) {
-            if (reuseStereoPair) {
+            if (menuImage) {
+              leftImage = m_vrNeutralImages[0];
+              rightImage = m_vrNeutralImages[1];
+              neutralEyes = true;
+            } else if (reuseStereoPair) {
               leftImage = m_vrSubmitImages[0];
               rightImage = m_vrSubmitImages[1];
             } else if (m_hadStereoFrame) {
               m_hadStereoFrame = false;
               Logger::warn(str::format(
-                "OpenVR frame ", frame + 1,
+                "OpenVR Present frame ", frame,
                 ": stereo capture grace expired after ", m_missedStereoFrames,
-                " frames; reverting to flat backbuffer submission"));
+                autoBackbuffer ? " frames; trying flat backbuffer submission"
+                               : " frames; flat backbuffer disabled"));
             }
           }
           m_eyeCapturedThisFrame = { false, false };
         }
 
-        if (leftImage && rightImage)
-          vrFrameSubmitted = SubmitCapturedVRFrame(leftImage, rightImage, lock);
-        else
-          vrFrameSubmitted = SubmitVRFrame(vrSourceImage, lock);
+        if (leftImage && rightImage) {
+          vrPath = neutralEyes ? "menu_overlay_neutral" : "stereo";
+          vrFrameSubmitted = SubmitCapturedVRFrame(
+            leftImage, rightImage, menuImage, vrMenuActive, lock, vrDiagnostic);
+        } else if (autoBackbuffer && vrSourceImage) {
+          vrPath = "auto_backbuffer";
+          vrFrameSubmitted = SubmitVRFrame(vrSourceImage, lock, vrDiagnostic);
+        } else if (vrMenuActive && vrDiagnostic.overlayStatus) {
+          vrDiagnostic.skipReason = vrDiagnostic.overlayStatus;
+        } else if (autoBackbuffer) {
+          vrDiagnostic.skipReason = "backbuffer has no Vulkan image";
+        } else {
+          vrDiagnostic.skipReason = "no complete stereo pair or usable menu overlay, and AutoSubmitBackbuffer is disabled";
+        }
+      } else {
+        vrDiagnostic.skipReason = "OpenVR bridge is inactive";
       }
+      logVrPresent();
+#ifdef _WIN32
+      if (useGDIFallback)
+        return PresentImageGDI(m_window);
+#endif
       const bool skipMonitorPresent = vrFrameSubmitted
         && env::getEnvVar("EZ2_VR_SKIP_MONITOR_PRESENT") == "1";
       if (skipMonitorPresent && !std::exchange(m_loggedMonitorPresentSkip, true))
@@ -267,6 +345,8 @@ namespace dxvk {
       PresentImage(presentInterval, skipMonitorPresent);
       return D3D_OK;
     } catch (const DxvkError& e) {
+      vrDiagnostic.skipReason = "DXVK error before VR submission (see error below)";
+      logVrPresent();
       Logger::err(e.message());
 #ifdef _WIN32
       return PresentImageGDI(m_window);
@@ -1041,12 +1121,15 @@ namespace dxvk {
 
   bool D3D9SwapChainEx::SubmitVRFrame(
           const Rc<DxvkImage>& sourceImage,
-          D3D9DeviceLock&      deviceLock) {
+          D3D9DeviceLock&      deviceLock,
+          VrPresentDiagnostic& diagnostic) {
     std::unique_lock<std::mutex> vrSubmitLock(m_vrSubmitMutex);
 
     const DxvkImageCreateInfo& sourceInfo = sourceImage->info();
     if (sourceInfo.type != VK_IMAGE_TYPE_2D || sourceInfo.numLayers != 1) {
-      VrInstance::s_instance.setLastError("Unsupported D3D9 backbuffer image shape");
+      diagnostic.skipReason = "unsupported D3D9 backbuffer image shape";
+      VrInstance::s_instance.setLastError(diagnostic.skipReason);
+      Logger::warn(str::format("OpenVR: ", diagnostic.skipReason));
       return false;
     }
 
@@ -1140,7 +1223,7 @@ namespace dxvk {
       bool submitted = false;
       try {
         submitted = VrInstance::s_instance.submitTexture(
-          m_device, leftImage, rightImage, m_vrImageRecreationCount);
+          m_device, leftImage, rightImage, nullptr, true, m_vrImageRecreationCount, diagnostic);
       } catch (...) {
         vrSubmitLock.unlock();
         deviceLock = m_parent->LockDevice();
@@ -1150,10 +1233,101 @@ namespace dxvk {
       deviceLock = m_parent->LockDevice();
       return submitted;
     } catch (const DxvkError& error) {
+      if (diagnostic.leftCode < 0)
+        diagnostic.skipReason = "failed to prepare or submit the D3D9 backbuffer (see error below)";
       VrInstance::s_instance.setLastError(error.message().c_str());
       Logger::err(str::format("OpenVR: failed to prepare the D3D9 backbuffer: ", error.message()));
       return false;
     }
+  }
+
+
+  static Rc<DxvkImage> CreateVRMenuImage(const Rc<DxvkDevice>& device, VkExtent3D extent, const char* name) {
+    DxvkImageCreateInfo info = { };
+    info.type = VK_IMAGE_TYPE_2D;
+    info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    info.extent = extent;
+    info.numLayers = 1;
+    info.mipLevels = 1;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+               | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+                | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    info.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    info.debugName = name;
+    return device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  }
+
+
+  Rc<DxvkImage> D3D9SwapChainEx::PrepareVRMenuFrame(D3D9CommonTexture* backBuffer) {
+    Rc<DxvkImage> source = backBuffer->GetImage();
+    const auto extent = source->info().extent;
+    Rc<DxvkImage> resolve;
+    if (source->info().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
+      resolve = backBuffer->GetResolveImage();
+      if (!resolve)
+        throw DxvkError("OpenVR menu: could not resolve the multisampled backbuffer");
+    }
+
+    if (!m_vrOverlayImage || m_vrOverlayImage->info().extent != extent) {
+      VrInstance::s_instance.releaseMenuTexture(m_vrOverlayImage);
+      m_vrOverlayImage = CreateVRMenuImage(m_device, extent, "EZ2VR menu overlay image");
+      ++m_vrImageRecreationCount;
+    }
+
+    m_parent->EmitCs([destination = m_vrOverlayImage, source, resolve, extent] (DxvkContext* context) {
+      if (resolve) {
+        VkImageResolve region = { };
+        region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        region.dstSubresource = region.srcSubresource;
+        region.extent = extent;
+        context->resolveImage(resolve, source, region, VK_FORMAT_UNDEFINED,
+          VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_NONE);
+      }
+
+      const auto& input = resolve ? resolve : source;
+      DxvkImageViewKey view = { };
+      view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      view.mipCount = 1;
+      view.layerCount = 1;
+      view.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      view.format = input->info().format;
+      auto srcView = input->createView(view);
+      view.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      view.format = destination->info().format;
+      VkOffset3D offsets[] = { { 0, 0, 0 }, { int32_t(extent.width), int32_t(extent.height), 1 } };
+      context->blitImageView(destination->createView(view), offsets, srcView, offsets, VK_FILTER_NEAREST);
+      context->transformImage(destination, destination->getAvailableSubresources(),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    });
+    return m_vrOverlayImage;
+  }
+
+
+  void D3D9SwapChainEx::EnsureVRNeutralEyes(VkExtent3D extent) {
+    if (m_vrNeutralImages[0] && m_vrNeutralImages[1]
+     && m_vrNeutralImages[0]->info().extent == extent)
+      return;
+
+    std::array<Rc<DxvkImage>, 2> eyes = {
+      CreateVRMenuImage(m_device, extent, "EZ2VR neutral left eye"),
+      CreateVRMenuImage(m_device, extent, "EZ2VR neutral right eye")
+    };
+    m_parent->EmitCs([eyes] (DxvkContext* context) {
+      for (const auto& eye : eyes) {
+        context->initImage(eye, VK_IMAGE_LAYOUT_UNDEFINED);
+        context->transformImage(eye, eye->getAvailableSubresources(),
+          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      }
+    });
+    m_vrNeutralImages = std::move(eyes);
+    ++m_vrImageRecreationCount;
   }
 
 
@@ -1330,7 +1504,10 @@ namespace dxvk {
   bool D3D9SwapChainEx::SubmitCapturedVRFrame(
           const Rc<DxvkImage>& leftImage,
           const Rc<DxvkImage>& rightImage,
-          D3D9DeviceLock&      deviceLock) {
+          const Rc<DxvkImage>& menuImage,
+          bool                 allowImplicitPoseWait,
+          D3D9DeviceLock&      deviceLock,
+          VrPresentDiagnostic& diagnostic) {
     bool submitted = false;
     try {
       {
@@ -1340,7 +1517,8 @@ namespace dxvk {
 
         deviceLock = D3D9DeviceLock();
         submitted = VrInstance::s_instance.submitTexture(
-          m_device, leftImage, rightImage, m_vrImageRecreationCount);
+          m_device, leftImage, rightImage, menuImage, allowImplicitPoseWait,
+          m_vrImageRecreationCount, diagnostic);
       }
     } catch (...) {
       deviceLock = m_parent->LockDevice();
@@ -1355,6 +1533,7 @@ namespace dxvk {
     std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
     if (!m_vrSubmitImages[0] && !m_vrSubmitImages[1]
      && !m_vrCaptureImages[0] && !m_vrCaptureImages[1]
+     && !m_vrNeutralImages[0] && !m_vrOverlayImage
      && !m_eyeCapturedThisFrame[0] && !m_eyeCapturedThisFrame[1]) {
       m_vrCaptureSourceInfo = { };
       m_vrPresentFrameCount = 0;
@@ -1372,6 +1551,9 @@ namespace dxvk {
       return D3DERR_DEVICELOST;
     }
 
+    VrInstance::s_instance.releaseMenuTexture(m_vrOverlayImage);
+    m_vrOverlayImage = nullptr;
+    m_vrNeutralImages = { };
     m_vrSubmitImages = { };
     m_vrCaptureImages = { };
     m_eyeCapturedThisFrame = { false, false };
