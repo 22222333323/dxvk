@@ -8,7 +8,8 @@ EXPORTS
   EZ2VR_GetHmdPose
   EZ2VR_GetControllerPose
   EZ2VR_GetInputState
-  EZ2VR_SetMenuOverlayActive
+  EZ2VR_SetMenuOverlayMode
+  EZ2VR_MarkMenuBackbuffer
   EZ2VR_GetMenuPointer
   EZ2VR_SetAutoSubmitBackbuffer
   EZ2VR_WaitGetPoses

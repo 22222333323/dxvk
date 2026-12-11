@@ -232,7 +232,9 @@ namespace dxvk {
       auto& vr = VrInstance::s_instance;
       bool vrFrameSubmitted = false;
       if (vr.isActive()) {
-        const bool vrMenuActive = vr.menuOverlayActive();
+        EZ2VR_MenuMode menuBackbuffer;
+        const auto menuMode = vr.takeMenuFrameMode(menuBackbuffer);
+        const bool vrMenuActive = menuMode != EZ2VR_MENU_HIDDEN;
         const bool autoBackbuffer = vr.autoSubmitBackbuffer();
         auto* vrBackBuffer = m_backBuffers[0]->GetCommonTexture();
         Rc<DxvkImage> vrSourceImage = vrBackBuffer ? vrBackBuffer->GetImage() : nullptr;
@@ -244,11 +246,14 @@ namespace dxvk {
           std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
           const bool leftCaptured = m_eyeCapturedThisFrame[0];
           const bool rightCaptured = m_eyeCapturedThisFrame[1];
-          if (vrMenuActive) {
+          const bool stereoCaptured = leftCaptured && rightCaptured;
+          const bool neutralMenu = menuMode == EZ2VR_MENU_NO_SCENE && !stereoCaptured;
+          const bool uiOnlyStereo = stereoCaptured && menuBackbuffer != EZ2VR_MENU_HIDDEN;
+          if (vrMenuActive && (neutralMenu || uiOnlyStereo)) {
             if (vrSourceImage) {
               try {
-                menuImage = PrepareVRMenuFrame(vrBackBuffer);
-                if (!(leftCaptured && rightCaptured))
+                menuImage = PrepareVRMenuFrame(vrBackBuffer, uiOnlyStereo && menuBackbuffer == EZ2VR_MENU_SCENE_KEYED);
+                if (neutralMenu)
                   EnsureVRNeutralEyes(menuImage->info().extent);
               } catch (const DxvkError& error) {
                 menuImage = nullptr;
@@ -264,10 +269,19 @@ namespace dxvk {
               "OpenVR Present frame ", frame, " selection: "
               "CaptureActiveRT(0)=", leftCaptured ? "hit" : "miss",
               ", CaptureActiveRT(1)=", rightCaptured ? "hit" : "miss",
-              ", menuOverlayActive=", vrMenuActive,
+              ", menuOverlayMode=", int(menuMode),
+              ", menuBackbuffer=", int(menuBackbuffer),
               ", autoSubmitBackbuffer=", autoBackbuffer));
           }
-          if (leftCaptured && rightCaptured) {
+          if (neutralMenu) {
+            m_hadStereoFrame = false;
+            m_missedStereoFrames = 0;
+            if (menuImage) {
+              leftImage = m_vrNeutralImages[0];
+              rightImage = m_vrNeutralImages[1];
+              neutralEyes = true;
+            }
+          } else if (stereoCaptured) {
             std::swap(m_vrSubmitImages, m_vrCaptureImages);
             leftImage = m_vrSubmitImages[0];
             rightImage = m_vrSubmitImages[1];
@@ -281,27 +295,19 @@ namespace dxvk {
           const bool reuseStereoPair = m_hadStereoFrame
             && m_missedStereoFrames <= 15
             && m_vrSubmitImages[0] && m_vrSubmitImages[1];
-          if ((!leftCaptured && !rightCaptured && m_hadStereoFrame)
-           || leftCaptured != rightCaptured) {
-            if (m_stereoMissWarningCount < 10) {
+          if (!neutralMenu && !stereoCaptured) {
+            if ((m_hadStereoFrame || leftCaptured != rightCaptured) && m_stereoMissWarningCount < 10) {
               ++m_stereoMissWarningCount;
               Logger::warn(str::format(
                 "OpenVR Present frame ", frame,
                 ": stereo capture miss ", m_missedStereoFrames,
                 " (eye0Captured=", leftCaptured,
                 ", eye1Captured=", rightCaptured,
-                menuImage ? "); submitting neutral menu eyes"
-                : reuseStereoPair ? "); reusing last complete stereo pair"
+                reuseStereoPair ? "); reusing last complete stereo pair"
                 : autoBackbuffer ? "); trying flat backbuffer"
                 : "); flat backbuffer disabled"));
             }
-          }
-          if (!leftCaptured || !rightCaptured) {
-            if (menuImage) {
-              leftImage = m_vrNeutralImages[0];
-              rightImage = m_vrNeutralImages[1];
-              neutralEyes = true;
-            } else if (reuseStereoPair) {
+            if (reuseStereoPair) {
               leftImage = m_vrSubmitImages[0];
               rightImage = m_vrSubmitImages[1];
             } else if (m_hadStereoFrame) {
@@ -319,7 +325,7 @@ namespace dxvk {
         if (leftImage && rightImage) {
           vrPath = neutralEyes ? "menu_overlay_neutral" : "stereo";
           vrFrameSubmitted = SubmitCapturedVRFrame(
-            leftImage, rightImage, menuImage, vrMenuActive, lock, vrDiagnostic);
+            leftImage, rightImage, menuImage, neutralEyes, lock, vrDiagnostic);
         } else if (autoBackbuffer && vrSourceImage) {
           vrPath = "auto_backbuffer";
           vrFrameSubmitted = SubmitVRFrame(vrSourceImage, lock, vrDiagnostic);
@@ -1264,7 +1270,7 @@ namespace dxvk {
   }
 
 
-  Rc<DxvkImage> D3D9SwapChainEx::PrepareVRMenuFrame(D3D9CommonTexture* backBuffer) {
+  Rc<DxvkImage> D3D9SwapChainEx::PrepareVRMenuFrame(D3D9CommonTexture* backBuffer, bool keyed) {
     Rc<DxvkImage> source = backBuffer->GetImage();
     const auto extent = source->info().extent;
     Rc<DxvkImage> resolve;
@@ -1280,7 +1286,7 @@ namespace dxvk {
       ++m_vrImageRecreationCount;
     }
 
-    m_parent->EmitCs([destination = m_vrOverlayImage, source, resolve, extent] (DxvkContext* context) {
+    m_parent->EmitCs([destination = m_vrOverlayImage, source, resolve, extent, keyed] (DxvkContext* context) {
       if (resolve) {
         VkImageResolve region = { };
         region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -1296,15 +1302,17 @@ namespace dxvk {
       view.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
       view.mipCount = 1;
       view.layerCount = 1;
-      view.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      view.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
       view.format = input->info().format;
       auto srcView = input->createView(view);
-      view.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      view.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       view.format = destination->info().format;
       VkOffset3D offsets[] = { { 0, 0, 0 }, { int32_t(extent.width), int32_t(extent.height), 1 } };
-      context->blitImageView(destination->createView(view), offsets, srcView, offsets, VK_FILTER_NEAREST);
+      auto dstView = destination->createView(view);
+      context->blitImageView(dstView, offsets, srcView, offsets, VK_FILTER_NEAREST,
+        keyed ? DxvkBlitAlphaMode::Ez2MenuKey : DxvkBlitAlphaMode::Opaque);
       context->transformImage(destination, destination->getAvailableSubresources(),
-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        dstView->getLayout(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     });
     return m_vrOverlayImage;
   }
@@ -1531,6 +1539,7 @@ namespace dxvk {
 
   HRESULT D3D9SwapChainEx::ResetVRResources() {
     std::lock_guard<std::mutex> vrSubmitLock(m_vrSubmitMutex);
+    VrInstance::s_instance.markMenuBackbuffer(EZ2VR_MENU_HIDDEN);
     if (!m_vrSubmitImages[0] && !m_vrSubmitImages[1]
      && !m_vrCaptureImages[0] && !m_vrCaptureImages[1]
      && !m_vrNeutralImages[0] && !m_vrOverlayImage

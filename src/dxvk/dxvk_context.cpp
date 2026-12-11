@@ -225,7 +225,8 @@ namespace dxvk {
     const VkOffset3D*           dstOffsets,
     const Rc<DxvkImageView>&    srcView,
     const VkOffset3D*           srcOffsets,
-          VkFilter              filter) {
+          VkFilter              filter,
+          DxvkBlitAlphaMode     alphaMode) {
     this->endCurrentPass(true);
 
     auto mapping = util::resolveSrcComponentMapping(
@@ -234,7 +235,8 @@ namespace dxvk {
 
     // Use render pass path if we need format reinterpretation or if any
     // of the images are multisampled, which HW blit does not support.
-    bool useFb = dstView->image()->info().sampleCount != VK_SAMPLE_COUNT_1_BIT
+    bool useFb = alphaMode != DxvkBlitAlphaMode::Preserve
+              || dstView->image()->info().sampleCount != VK_SAMPLE_COUNT_1_BIT
               || srcView->image()->info().sampleCount != VK_SAMPLE_COUNT_1_BIT
               || dstView->image()->info().format != dstView->info().format
               || srcView->image()->info().format != srcView->info().format
@@ -254,7 +256,7 @@ namespace dxvk {
 
     if (useFb) {
       this->blitImageFb(dstView, dstOffsets,
-        srcView, srcOffsets, filter);
+        srcView, srcOffsets, filter, alphaMode);
     } else {
       this->blitImageHw(dstView, dstOffsets,
         srcView, srcOffsets, filter);
@@ -3343,7 +3345,8 @@ namespace dxvk {
     const VkOffset3D*           dstOffsets,
           Rc<DxvkImageView>     srcView,
     const VkOffset3D*           srcOffsets,
-          VkFilter              filter) {
+          VkFilter              filter,
+          DxvkBlitAlphaMode     alphaMode) {
     this->invalidateState();
 
     bool dstIsDepthStencil = dstView->info().aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -3407,6 +3410,7 @@ namespace dxvk {
     metaKey.dstFormat = dstView->info().format;
     metaKey.dstSamples = dstView->image()->info().sampleCount;
     metaKey.srcSamples = srcView->image()->info().sampleCount;
+    metaKey.alphaMode = alphaMode;
     metaKey.resolveMode = filter == VK_FILTER_NEAREST
       ? DxvkMetaBlitResolveMode::FilterNearest
       : DxvkMetaBlitResolveMode::FilterLinear;

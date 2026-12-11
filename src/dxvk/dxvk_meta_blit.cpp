@@ -1,6 +1,7 @@
 #include "dxvk_shader_builtin.h"
 #include "dxvk_device.h"
 #include "dxvk_meta_blit.h"
+#include "../../../shared/ez2vr_bridge.h"
 #include "dxvk_util.h"
 
 namespace dxvk {
@@ -163,6 +164,31 @@ namespace dxvk {
       ir::SsaDef(), ir::SsaDef(), ir::SsaDef(), ir::SsaDef(), ir::SsaDef()));
 
     value = helper.emitFormatVector(builder, key.dstFormat, value);
+
+    if (key.alphaMode != DxvkBlitAlphaMode::Preserve) {
+      constexpr auto f32 = ir::ScalarType::eF32;
+      constexpr auto b1 = ir::ScalarType::eBool;
+      const auto r = builder.add(ir::Op::CompositeExtract(f32, value, builder.makeConstant(0u)));
+      const auto g = builder.add(ir::Op::CompositeExtract(f32, value, builder.makeConstant(1u)));
+      const auto b = builder.add(ir::Op::CompositeExtract(f32, value, builder.makeConstant(2u)));
+      const auto one = builder.makeConstant(1.0f);
+      value = builder.add(ir::Op::CompositeConstruct(pixelType, r, g, b, one));
+
+      if (key.alphaMode == DxvkBlitAlphaMode::Ez2MenuKey) {
+        // Ignore backbuffer alpha. Match only the near-black RGB key, not black artwork.
+        const auto rb = builder.makeConstant(float(EZ2VR_MENU_KEY_RB) / 255.0f);
+        const auto tolerance = builder.makeConstant(0.5f / 255.0f);
+        const auto matchRb = [&] (ir::SsaDef component) {
+          auto delta = builder.add(ir::Op::FSub(f32, component, rb));
+          return builder.add(ir::Op::FLe(b1, builder.add(ir::Op::FAbs(f32, delta)), tolerance));
+        };
+        const auto keyRb = builder.add(ir::Op::BAnd(b1, matchRb(r), matchRb(b)));
+        const auto keyG = builder.add(ir::Op::FLe(b1, g, tolerance));
+        const auto isKey = builder.add(ir::Op::BAnd(b1, keyRb, keyG));
+        const auto mask = builder.add(ir::Op::CompositeConstruct(ir::BasicType(b1, 4u), isKey, isKey, isKey, isKey));
+        value = builder.add(ir::Op::Select(pixelType, mask, builder.makeConstantZero(pixelType), value));
+      }
+    }
 
     if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
       helper.exportBuiltIn(builder, ir::BuiltIn::eDepth, value);
@@ -454,6 +480,11 @@ namespace dxvk {
 
     if (key.dstSamples > VK_SAMPLE_COUNT_1_BIT)
       name << "_msx" << uint32_t(key.dstSamples);
+
+    if (key.alphaMode == DxvkBlitAlphaMode::Ez2MenuKey)
+      name << "_ez2_menu_key";
+    else if (key.alphaMode == DxvkBlitAlphaMode::Opaque)
+      name << "_opaque";
 
     if (key.srcSamples > VK_SAMPLE_COUNT_1_BIT) {
       name << "_msx" << uint32_t(key.srcSamples);

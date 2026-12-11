@@ -222,7 +222,7 @@ namespace dxvk {
     void PresentImage(UINT PresentInterval, bool SkipMonitorPresent);
     bool SubmitVRFrame(const Rc<DxvkImage>& sourceImage, D3D9DeviceLock& deviceLock,
       VrPresentDiagnostic& diagnostic);
-    Rc<DxvkImage> PrepareVRMenuFrame(D3D9CommonTexture* backBuffer);
+    Rc<DxvkImage> PrepareVRMenuFrame(D3D9CommonTexture* backBuffer, bool keyed);
     void EnsureVRNeutralEyes(VkExtent3D extent);
     bool SubmitCapturedVRFrame(
       const Rc<DxvkImage>& leftImage,

@@ -412,13 +412,15 @@ namespace dxvk {
      * \param [in] dstOffsets Two pixel coordinates in the destination image
      * \param [in] srcOffsets Two pixel coordinates in the source image
      * \param [in] filter Texture filter
+     * \param [in] alphaMode Optional alpha conversion for single-sample color blits
      */
     void blitImageView(
       const Rc<DxvkImageView>&    dstView,
       const VkOffset3D*           dstOffsets,
       const Rc<DxvkImageView>&    srcView,
       const VkOffset3D*           srcOffsets,
-            VkFilter              filter);
+            VkFilter              filter,
+            DxvkBlitAlphaMode     alphaMode = DxvkBlitAlphaMode::Preserve);
     
     /**
      * \brief Clears a buffer with a fixed value
@@ -1412,7 +1414,8 @@ namespace dxvk {
       const VkOffset3D*           dstOffsets,
             Rc<DxvkImageView>     srcView,
       const VkOffset3D*           srcOffsets,
-            VkFilter              filter);
+            VkFilter              filter,
+            DxvkBlitAlphaMode     alphaMode);
 
     void blitImageHw(
       const Rc<DxvkImageView>&    dstView,

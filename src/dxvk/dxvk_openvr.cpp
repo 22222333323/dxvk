@@ -25,8 +25,8 @@ namespace dxvk {
 
   static VrFunctions g_vrFunctions;
   VrInstance VrInstance::s_instance;
-  constexpr float MenuWidth = 2.2f;
-  constexpr float MenuDistance = 2.2f;
+  constexpr float MenuWidth = 2.0f;
+  constexpr float MenuDistance = 2.0f;
   constexpr auto Standing = ETrackingUniverseOrigin_TrackingUniverseStanding;
 
 
@@ -351,6 +351,7 @@ namespace dxvk {
           set(EVRButtonId_k_EButton_Axis0 + stick, EZ2VR_SPRINT);
         set(EVRButtonId_k_EButton_A, EZ2VR_FLASHLIGHT);
         set(EVRButtonId_k_EButton_Grip, EZ2VR_KICK_RESERVE);
+        set(EVRButtonId_k_EButton_ApplicationMenu, EZ2VR_MENU);
       } else {
         state.turnX = axis.x;
         state.turnY = axis.y;
@@ -358,7 +359,6 @@ namespace dxvk {
         set(EVRButtonId_k_EButton_A, EZ2VR_ALT_FIRE);
         set(EVRButtonId_k_EButton_Grip, EZ2VR_USE);
       }
-      set(EVRButtonId_k_EButton_ApplicationMenu, EZ2VR_MENU);
     }
     return state;
   }
@@ -585,7 +585,7 @@ namespace dxvk {
     VkResult deviceIdleResult = VK_SUCCESS;
     if (!hasGraphicsQueue) {
       diagnostic.skipReason = "Vulkan graphics queue is unavailable";
-    } else if (!m_sourcePoseRead && !allowImplicitPoseWait && !m_menuActive) {
+    } else if (!m_sourcePoseRead && !allowImplicitPoseWait) {
       diagnostic.skipReason = "missing Source WaitGetPoses ticket for stereo";
     } else {
       deviceIdleResult = device->waitForIdle();
@@ -635,7 +635,7 @@ namespace dxvk {
           diagnostic.rightCode = static_cast<int>(m_compositor->Submit(
             EVREye_Eye_Right, &rightTexture, nullptr, EVRSubmitFlags_Submit_Default));
           m_compositor->PostPresentHandoff();
-          if (m_menuActive) {
+          if (m_menuMode != EZ2VR_MENU_HIDDEN) {
             if (!m_overlay || m_menuOverlay == k_ulOverlayHandleInvalid) {
               diagnostic.overlayStatus = "OpenVR menu overlay is unavailable";
             } else if (!menuImage) {
@@ -815,7 +815,7 @@ namespace dxvk {
     if (!checkOverlay(m_overlay->SetOverlayWidthInMeters(m_menuOverlay, MenuWidth), "SetOverlayWidthInMeters")
      || !checkOverlay(m_overlay->SetOverlayTextureBounds(m_menuOverlay, &bounds), "SetOverlayTextureBounds")
      || !checkOverlay(m_overlay->SetOverlayFlag(m_menuOverlay,
-          VROverlayFlags_IgnoreTextureAlpha, true), "SetOverlayFlag(IgnoreTextureAlpha)")) {
+          VROverlayFlags_IgnoreTextureAlpha, false), "SetOverlayFlag(IgnoreTextureAlpha)")) {
       checkOverlay(m_overlay->DestroyOverlay(m_menuOverlay), "DestroyOverlay");
       m_menuOverlay = k_ulOverlayHandleInvalid;
       return;
@@ -847,9 +847,16 @@ namespace dxvk {
   }
 
 
-  bool VrInstance::menuOverlayActive() {
+  EZ2VR_MenuMode VrInstance::takeMenuFrameMode(EZ2VR_MenuMode& menuBackbuffer) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
-    return m_active && m_menuActive && m_menuOverlay != k_ulOverlayHandleInvalid;
+    menuBackbuffer = std::exchange(m_menuBackbuffer, EZ2VR_MENU_HIDDEN);
+    return m_active && m_menuOverlay != k_ulOverlayHandleInvalid ? m_menuMode : EZ2VR_MENU_HIDDEN;
+  }
+
+
+  void VrInstance::markMenuBackbuffer(EZ2VR_MenuMode mode) {
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
+    m_menuBackbuffer = mode;
   }
 
 
@@ -861,13 +868,13 @@ namespace dxvk {
   }
 
 
-  void VrInstance::setMenuOverlayActive(bool active, bool recenter) {
+  void VrInstance::setMenuOverlayMode(EZ2VR_MenuMode mode, bool recenter) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
-    if (!active)
+    if (mode == EZ2VR_MENU_HIDDEN)
       hideMenuOverlay();
-    else if (!m_menuActive || recenter)
+    else if (m_menuMode == EZ2VR_MENU_HIDDEN || recenter)
       m_menuNeedsAnchor = true;
-    m_menuActive = active;
+    m_menuMode = mode;
   }
 
 
@@ -953,7 +960,7 @@ namespace dxvk {
 
 
   bool VrInstance::menuPointerLocked(float& u, float& v, float& distance) {
-    if (!m_menuActive || !m_menuVisible || m_menuNeedsAnchor || m_menuHeight <= 0.0f)
+    if (m_menuMode == EZ2VR_MENU_HIDDEN || !m_menuVisible || m_menuNeedsAnchor || m_menuHeight <= 0.0f)
       return false;
 
     HmdMatrix34_t ray;
@@ -1147,8 +1154,18 @@ namespace dxvk {
   }
 
 
-  extern "C" void __cdecl EZ2VR_SetMenuOverlayActive(int active, int recenterNow) {
-    VrInstance::s_instance.setMenuOverlayActive(active != 0, recenterNow != 0);
+  extern "C" void __cdecl EZ2VR_SetMenuOverlayMode(int mode, int recenterNow) {
+    if (mode < EZ2VR_MENU_HIDDEN || mode > EZ2VR_MENU_SCENE_KEYED) {
+      VrInstance::s_instance.setLastError("Invalid menu overlay mode");
+      Logger::warn("OpenVR: invalid menu overlay mode");
+      return;
+    }
+    VrInstance::s_instance.setMenuOverlayMode(static_cast<EZ2VR_MenuMode>(mode), recenterNow != 0);
+  }
+
+
+  extern "C" void __cdecl EZ2VR_MarkMenuBackbuffer(int keyed) {
+    VrInstance::s_instance.markMenuBackbuffer(keyed ? EZ2VR_MENU_SCENE_KEYED : EZ2VR_MENU_SCENE_OPAQUE);
   }
 
 

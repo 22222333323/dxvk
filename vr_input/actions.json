@@ -36,7 +36,7 @@
       "/actions/gameplay/in/crouch": "Toggle Crouch (optional binding)",
       "/actions/gameplay/in/sprint": "Sprint",
       "/actions/gameplay/in/flashlight": "Flashlight",
-      "/actions/gameplay/in/menu": "Menu",
+      "/actions/gameplay/in/menu": "Toggle Pause Menu",
       "/actions/gameplay/in/weaponnext": "Next Weapon",
       "/actions/gameplay/in/kick": "Kick (reserved)"
     }

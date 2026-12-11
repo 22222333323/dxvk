@@ -74,8 +74,9 @@ namespace dxvk {
     int getHmdPose(float outMat3x4[12], int* outPoseValid);
     int getControllerPose(int hand, float outMat3x4[12], int* outPoseValid);
     int getInputState(EZ2VR_InputState* outState);
-    bool menuOverlayActive();
-    void setMenuOverlayActive(bool active, bool recenter);
+    EZ2VR_MenuMode takeMenuFrameMode(EZ2VR_MenuMode& menuBackbuffer);
+    void setMenuOverlayMode(EZ2VR_MenuMode mode, bool recenter);
+    void markMenuBackbuffer(EZ2VR_MenuMode mode);
     int getMenuPointer(int* hit, float* u, float* v, float* distance);
     void releaseMenuTexture(const Rc<DxvkImage>& image);
     bool submitTexture(
@@ -136,7 +137,8 @@ namespace dxvk {
 
     VROverlayHandle_t m_menuOverlay = k_ulOverlayHandleInvalid;
     VROverlayHandle_t m_pointerOverlay = k_ulOverlayHandleInvalid;
-    bool m_menuActive = false;
+    EZ2VR_MenuMode m_menuMode = EZ2VR_MENU_HIDDEN;
+    EZ2VR_MenuMode m_menuBackbuffer = EZ2VR_MENU_HIDDEN;
     bool m_menuVisible = false;
     bool m_menuNeedsAnchor = true;
     float m_menuHeight = 0.0f;

@@ -19,6 +19,12 @@ namespace dxvk {
     ResolveAverage    = 2u,
   };
 
+  enum class DxvkBlitAlphaMode : uint32_t {
+    Preserve,
+    Opaque,
+    Ez2MenuKey,
+  };
+
   /**
    * \brief Meta blit pipeline
    *
@@ -43,13 +49,15 @@ namespace dxvk {
       VkSampleCountFlagBits   dstSamples  = VK_SAMPLE_COUNT_1_BIT;
       VkSampleCountFlagBits   srcSamples  = VK_SAMPLE_COUNT_1_BIT;
       DxvkMetaBlitResolveMode resolveMode = DxvkMetaBlitResolveMode::FilterNearest;
+      DxvkBlitAlphaMode       alphaMode  = DxvkBlitAlphaMode::Preserve;
 
       bool eq(const Key& other) const {
         return srcViewType  == other.srcViewType
             && dstFormat    == other.dstFormat
             && dstSamples   == other.dstSamples
             && srcSamples   == other.srcSamples
-            && resolveMode  == other.resolveMode;
+            && resolveMode  == other.resolveMode
+            && alphaMode    == other.alphaMode;
       }
 
       size_t hash() const {
@@ -59,6 +67,7 @@ namespace dxvk {
         hash.add(uint32_t(dstSamples));
         hash.add(uint32_t(srcSamples));
         hash.add(uint32_t(resolveMode));
+        hash.add(uint32_t(alphaMode));
         return hash;
       }
     };
